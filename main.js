@@ -1,12 +1,28 @@
 const { app, BrowserWindow, WebContentsView, ipcMain, Menu, clipboard, nativeTheme, session } = require('electron');
 const path = require('path');
 const fs = require('fs');
+const crypto = require('crypto');
+const vpn = require('./vpn');
 
 const TAB_H = 44;   // высота полосы вкладок (должна совпадать с CSS в ui.html)
 const TOOL_H = 48;  // высота панели адреса (должна совпадать с CSS)
 const PARTITION = 'persist:orbis';
+const INCOG = 'orbis-incognito'; // без «persist:» — хранится только в памяти
 
 // ---------- настройки ----------
+const DEFAULT_GROUPS = [
+  { name: 'YouTube', enabled: true, test: 'https://www.youtube.com/generate_204',
+    domains: ['youtube.com', 'youtu.be', 'googlevideo.com', 'ytimg.com', 'ggpht.com', 'youtube-nocookie.com'] },
+  { name: 'Instagram', enabled: true,
+    domains: ['instagram.com', 'cdninstagram.com', 'fbcdn.net', 'facebook.com', 'fb.com'] },
+  { name: 'Discord', enabled: true,
+    domains: ['discord.com', 'discord.gg', 'discordapp.com', 'discordapp.net', 'discord.media', 'discordcdn.com'] },
+  { name: 'Telegram', enabled: true,
+    domains: ['telegram.org', 't.me', 'telegram.me', 'telesco.pe', 'tdesktop.com'] },
+  { name: 'X / Twitter', enabled: true,
+    domains: ['twitter.com', 'x.com', 'twimg.com', 't.co'] },
+];
+
 const DEFAULTS = {
   theme: 'dark',                 // system | dark | amoled | light
   accent: '#9b7bff',
@@ -17,20 +33,116 @@ const DEFAULTS = {
     { name: 'YouTube', url: 'https://www.youtube.com' },
     { name: 'Discord', url: 'https://discord.com/app' },
   ],
+  privacy: {
+    auto: true,                  // автоочистка при запретных сайтах и запросах
+    mode: 'all',                 // all = стереть всю историю, entry = только запись об этом
+    keywords: ['порно', 'porn', 'хентай', 'hentai', 'xxx', 'эротическ', 'erotic', 'onlyfans', 'nsfw', 'rule34', 'вебкам', 'camgirl'],
+    domains: ['pornhub.com', 'xvideos.com', 'xnxx.com', 'xhamster.com', 'redtube.com', 'youporn.com', 'spankbang.com',
+      'eporner.com', 'chaturbate.com', 'stripchat.com', 'rule34.xxx', 'nhentai.net', 'e-hentai.org', 'hanime.tv',
+      'onlyfans.com', 'motherless.com', 'tnaflix.com', 'porn.com'],
+  },
+  vpn: {
+    enabled: false,
+    input: '',                   // ссылка подписки или ключи, по одному в строке
+    allVpn: false,               // весь трафик браузера через VPN
+    ruDirect: true,              // .ru/.su/.рф напрямую
+    groups: DEFAULT_GROUPS,
+  },
+  hwid: '',
 };
-let settings = { ...DEFAULTS };
+let settings = JSON.parse(JSON.stringify(DEFAULTS));
 let settingsFile = '';
+let historyFile = '';
+let serversFile = '';
 
 function loadSettings() {
   try {
     const raw = JSON.parse(fs.readFileSync(settingsFile, 'utf8'));
-    settings = { ...DEFAULTS, ...raw };
+    settings = {
+      ...DEFAULTS, ...raw,
+      privacy: { ...DEFAULTS.privacy, ...(raw.privacy || {}) },
+      vpn: { ...DEFAULTS.vpn, ...(raw.vpn || {}) },
+    };
   } catch (e) {
-    settings = { ...DEFAULTS };
+    settings = JSON.parse(JSON.stringify(DEFAULTS));
   }
+  if (!settings.hwid) { settings.hwid = crypto.randomBytes(8).toString('hex'); saveSettings(); }
+  rebuildKw();
 }
 function saveSettings() {
   try { fs.writeFileSync(settingsFile, JSON.stringify(settings, null, 2)); } catch (e) { /* ignore */ }
+}
+
+// ---------- история и автоочистка ----------
+let history = [];   // { t, url, title }
+let saveTimer = null;
+let kwRe = null;
+
+function loadHistory() {
+  try { history = JSON.parse(fs.readFileSync(historyFile, 'utf8')); if (!Array.isArray(history)) history = []; } catch (e) { history = []; }
+}
+function saveHistoryNow() {
+  clearTimeout(saveTimer); saveTimer = null;
+  try { fs.writeFileSync(historyFile, JSON.stringify(history)); } catch (e) { /* ignore */ }
+}
+function saveHistorySoon() {
+  if (saveTimer) return;
+  saveTimer = setTimeout(saveHistoryNow, 1500);
+}
+
+const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+function rebuildKw() {
+  const kws = (settings.privacy.keywords || []).map((s) => String(s).trim()).filter(Boolean);
+  kwRe = kws.length ? new RegExp('(^|[^\\p{L}\\p{N}])(?:' + kws.map(escapeRe).join('|') + ')', 'iu') : null;
+}
+
+/** Возвращает false или причину: 'domain' | 'query' | 'title'. */
+function checkSensitive(rawUrl, title) {
+  const p = settings.privacy;
+  if (!p || !p.auto) return false;
+  if (title && kwRe && kwRe.test(title)) return 'title';
+  let u;
+  try { u = new URL(rawUrl); } catch (e) { return false; }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+  const host = u.hostname.toLowerCase().replace(/^www\./, '');
+  const domains = (p.domains || []).map((d) => String(d).trim().toLowerCase()).filter(Boolean);
+  if (domains.some((d) => host === d || host.endsWith('.' + d))) return 'domain';
+  if (/\.(xxx|porn|sex|adult)$/.test(host)) return 'domain';
+  const hostKw = (p.keywords || []).map((k) => String(k).trim().toLowerCase()).filter((k) => k.length >= 4 && /^[a-z0-9-]+$/.test(k));
+  if (hostKw.some((k) => host.includes(k))) return 'domain';
+  if (kwRe) {
+    for (const key of ['q', 'query', 'text', 'search_query', 'p', 'wd', 'k', 'keyword', 's']) {
+      const v = u.searchParams.get(key);
+      if (v && kwRe.test(v)) return 'query';
+    }
+  }
+  return false;
+}
+
+async function wipeTraces(tab, url, kind) {
+  const p = settings.privacy;
+  if (p.mode === 'all') history = [];
+  else history = history.filter((e) => !checkSensitive(e.url, e.title));
+  saveHistoryNow();
+  const ses = session.fromPartition(PARTITION);
+  try {
+    if (kind === 'domain') await ses.clearStorageData({ origin: new URL(url).origin });
+    await ses.clearCache();
+  } catch (e) { /* ignore */ }
+  try { if (tab && tab.view) tab.view.webContents.navigationHistory.clear(); } catch (e) { /* ignore */ }
+  if (win && !win.isDestroyed()) win.webContents.send('history-changed');
+}
+
+function onVisit(tab, url, title) {
+  if (tab.incognito) return;
+  const hit = checkSensitive(url, title);
+  if (hit) { wipeTraces(tab, url, hit); return; }
+  if (!/^https?:/i.test(url)) return;
+  const last = history[history.length - 1];
+  if (last && last.url === url) { if (title) last.title = title; }
+  else history.push({ t: Date.now(), url, title: title || '' });
+  if (history.length > 3000) history = history.slice(-3000);
+  saveHistorySoon();
 }
 
 // ---------- вкладки ----------
@@ -38,7 +150,7 @@ let win = null;
 let tabs = [];
 let activeId = null;
 let nextId = 1;
-let overlay = false; // true, когда в интерфейсе открыто меню или настройки: страницу временно прячем
+let overlay = false; // true, когда в интерфейсе открыто меню или панель: страницу временно прячем
 
 const active = () => tabs.find((t) => t.id === activeId);
 
@@ -51,9 +163,9 @@ function toUrl(input) {
   return settings.searchUrl + encodeURIComponent(s);
 }
 
-function newTab(url) {
+function newTab(url, incognito) {
   const tab = {
-    id: nextId++, view: null, home: true,
+    id: nextId++, view: null, home: true, incognito: !!incognito,
     title: 'Новая вкладка', url: '', favicon: '',
     loading: false, canBack: false, canForward: false,
   };
@@ -73,24 +185,32 @@ function refreshNav(tab) {
 
 function createView(tab) {
   const view = new WebContentsView({
-    webPreferences: { partition: PARTITION, contextIsolation: true, sandbox: true },
+    webPreferences: { partition: tab.incognito ? INCOG : PARTITION, contextIsolation: true, sandbox: true },
   });
   const wc = view.webContents;
 
-  wc.setWindowOpenHandler(({ url }) => { newTab(url); return { action: 'deny' }; });
-  wc.on('page-title-updated', (e, title) => { tab.title = title; sync(); });
+  wc.setWindowOpenHandler(({ url }) => { newTab(url, tab.incognito); return { action: 'deny' }; });
+  wc.on('page-title-updated', (e, title) => {
+    tab.title = title;
+    if (!tab.incognito) {
+      const hit = checkSensitive('', title);
+      if (hit) wipeTraces(tab, tab.url, hit);
+      else { const last = history[history.length - 1]; if (last && last.url === tab.url) { last.title = title; saveHistorySoon(); } }
+    }
+    sync();
+  });
   wc.on('page-favicon-updated', (e, favs) => { tab.favicon = (favs && favs[0]) || ''; sync(); });
   wc.on('did-start-loading', () => { tab.loading = true; sync(); });
   wc.on('did-stop-loading', () => { tab.loading = false; refreshNav(tab); sync(); });
-  wc.on('did-navigate', (e, url) => { tab.url = url; refreshNav(tab); sync(); });
+  wc.on('did-navigate', (e, url) => { tab.url = url; onVisit(tab, url, tab.title); refreshNav(tab); sync(); });
   wc.on('did-navigate-in-page', (e, url, isMain) => {
-    if (isMain) { tab.url = url; refreshNav(tab); sync(); }
+    if (isMain) { tab.url = url; onVisit(tab, url, tab.title); refreshNav(tab); sync(); }
   });
   wc.on('context-menu', (e, p) => {
     const items = [];
     if (p.linkURL) {
       items.push(
-        { label: 'Открыть в новой вкладке', click: () => newTab(p.linkURL) },
+        { label: 'Открыть в новой вкладке', click: () => newTab(p.linkURL, tab.incognito) },
         { label: 'Копировать адрес ссылки', click: () => clipboard.writeText(p.linkURL) },
         { type: 'separator' },
       );
@@ -118,6 +238,10 @@ function navigate(tab, input) {
   const url = toUrl(input);
   tab.home = false;
   tab.url = url;
+  if (!tab.incognito) {
+    const hit = checkSensitive(url, '');
+    if (hit) wipeTraces(tab, url, hit);
+  }
   if (!tab.view) createView(tab);
   tab.view.webContents.loadURL(url).catch(() => {});
   sync();
@@ -126,6 +250,11 @@ function navigate(tab, input) {
 function goHome(tab) {
   if (!settings.home.trim()) { tab.home = true; sync(); }
   else navigate(tab, settings.home);
+}
+
+async function wipeIncognito() {
+  const ses = session.fromPartition(INCOG);
+  try { await ses.clearStorageData(); await ses.clearCache(); } catch (e) { /* ignore */ }
 }
 
 function closeTab(id) {
@@ -137,6 +266,7 @@ function closeTab(id) {
     try { t.view.webContents.close(); } catch (e) { /* ignore */ }
   }
   tabs.splice(i, 1);
+  if (t.incognito && !tabs.some((x) => x.incognito)) wipeIncognito();
   if (tabs.length === 0) { newTab(); return; }
   if (activeId === id) activeId = tabs[Math.min(i, tabs.length - 1)].id;
   sync();
@@ -170,10 +300,10 @@ function sync() {
     activeId,
     tabs: tabs.map((t) => ({
       id: t.id,
-      title: t.home ? 'Новая вкладка' : (t.title || t.url),
+      title: t.home ? (t.incognito ? 'Приватная вкладка' : 'Новая вкладка') : (t.title || t.url),
       url: t.home ? '' : t.url,
       favicon: t.home ? '' : t.favicon,
-      loading: t.loading, canBack: t.canBack, canForward: t.canForward, home: t.home,
+      loading: t.loading, canBack: t.canBack, canForward: t.canForward, home: t.home, incognito: t.incognito,
     })),
   });
 }
@@ -195,6 +325,100 @@ function nav(kind) {
   } else if (kind === 'stop') {
     wc.stop();
   }
+}
+
+// ---------- VPN (sing-box как локальный прокси для Orbis) ----------
+let vpnProc = null;
+let vpnPort = 0;
+let vpnState = { running: false, busy: false, servers: 0, message: 'Выключен', log: '' };
+const vpnLog = [];
+
+function pushVpn() {
+  if (win && !win.isDestroyed()) win.webContents.send('vpn', vpnState);
+}
+function setVpn(patch) { vpnState = { ...vpnState, ...patch }; pushVpn(); }
+
+async function applyProxy() {
+  const rules = vpnState.running && vpnPort
+    ? { proxyRules: 'socks5://127.0.0.1:' + vpnPort, proxyBypassRules: '<local>' }
+    : { mode: 'system' };
+  for (const part of [PARTITION, INCOG]) {
+    const s = session.fromPartition(part);
+    try { await s.setProxy(rules); await s.closeAllConnections(); } catch (e) { /* ignore */ }
+  }
+}
+
+function vpnKill() {
+  if (vpnProc) { try { vpnProc.kill(); } catch (e) { /* ignore */ } vpnProc = null; }
+}
+
+async function vpnStop() {
+  vpnKill();
+  vpnPort = 0;
+  setVpn({ running: false, busy: false, message: 'Выключен' });
+  await applyProxy();
+}
+
+async function vpnStart() {
+  vpnKill();
+  setVpn({ busy: true, running: false, message: 'Запускаю…' });
+  const servers = vpn.loadServers(serversFile);
+  if (!servers.length) {
+    setVpn({ busy: false, servers: 0, message: 'Нет серверов: вставь подписку и нажми «Сохранить и обновить серверы»' });
+    return false;
+  }
+  const exe = vpn.singBoxPath();
+  if (!exe) { setVpn({ busy: false, message: 'Ядро sing-box не найдено в этой сборке' }); return false; }
+  let port; let cfg;
+  try {
+    port = await vpn.freePort();
+    cfg = vpn.buildConfig(servers, settings.vpn, port);
+  } catch (e) { setVpn({ busy: false, message: 'Не удалось собрать конфиг: ' + (e.message || e) }); return false; }
+  const cfgPath = path.join(app.getPath('userData'), 'singbox.json');
+  fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2));
+  const chk = vpn.check(exe, cfgPath);
+  if (!chk.ok) { setVpn({ busy: false, message: 'Ядро не приняло конфиг: ' + chk.text }); return false; }
+  vpnLog.length = 0;
+  vpnProc = vpn.run(exe, cfgPath, (line) => { vpnLog.push(line); if (vpnLog.length > 20) vpnLog.shift(); },
+    (code) => {
+      if (vpnProc) {
+        vpnProc = null; vpnPort = 0;
+        setVpn({ running: false, busy: false, message: 'Ядро остановилось (код ' + code + '). ' + vpnLog.slice(-2).join(' ') });
+        applyProxy();
+      }
+    });
+  const ok = await vpn.waitPort(port, 5000);
+  if (!ok) {
+    vpnKill();
+    setVpn({ busy: false, running: false, message: 'Ядро не запустилось. ' + vpnLog.slice(-2).join(' ') });
+    return false;
+  }
+  vpnPort = port;
+  setVpn({ running: true, busy: false, servers: servers.length, message: 'Работает · серверов: ' + servers.length });
+  await applyProxy();
+  return true;
+}
+
+async function vpnRefresh() {
+  setVpn({ busy: true, message: 'Обновляю серверы…' });
+  const lines = String(settings.vpn.input || '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+  let all = []; const notes = [];
+  for (const line of lines) {
+    const subUrl = vpn.extractSubUrl(line);
+    if (subUrl) {
+      const r = await vpn.fetchSubscription(subUrl, settings.hwid);
+      all = all.concat(r.servers);
+      notes.push(r.servers.length ? ('подписка: ' + r.servers.length) : ('подписка пуста (' + r.diag + ')'));
+    } else {
+      const s = vpn.fromLink(line);
+      if (s) all.push(s);
+    }
+  }
+  all = vpn.dedupe(all);
+  if (all.length) vpn.saveServers(serversFile, all);
+  setVpn({ busy: false, servers: all.length || vpn.loadServers(serversFile).length,
+    message: all.length ? ('Серверов загружено: ' + all.length) : ('Серверы не найдены. ' + notes.join('; ')) });
+  return vpnState;
 }
 
 // ---------- окно ----------
@@ -247,6 +471,7 @@ function buildMenu() {
     label: 'Orbis',
     submenu: [
       { label: 'Новая вкладка', accelerator: 'CmdOrCtrl+T', click: () => newTab() },
+      { label: 'Новая приватная вкладка', accelerator: 'CmdOrCtrl+Shift+N', click: () => newTab(null, true) },
       { label: 'Закрыть вкладку', accelerator: 'CmdOrCtrl+W', click: () => { if (activeId) closeTab(activeId); } },
       { label: 'Адресная строка', accelerator: 'CmdOrCtrl+L', click: () => { if (win) win.webContents.send('focus-address'); } },
       { label: 'Адресная строка (F6)', accelerator: 'F6', visible: false, click: () => { if (win) win.webContents.send('focus-address'); } },
@@ -269,16 +494,17 @@ function buildMenu() {
 // ---------- связь с интерфейсом ----------
 ipcMain.on('ui:ready', () => {
   sync();
-  if (win) win.webContents.send('settings', settings);
+  if (win) { win.webContents.send('settings', settings); pushVpn(); }
 });
 ipcMain.handle('settings:get', () => settings);
 ipcMain.handle('settings:set', (e, patch) => {
   settings = { ...settings, ...patch };
+  if (patch.privacy) rebuildKw();
   saveSettings();
   applyOverlayTheme();
   return settings;
 });
-ipcMain.on('tab:new', (e, url) => newTab(url));
+ipcMain.on('tab:new', (e, arg) => newTab(arg && arg.url, arg && arg.incognito));
 ipcMain.on('tab:close', (e, id) => closeTab(id));
 ipcMain.on('tab:switch', (e, id) => switchTab(id));
 ipcMain.on('tab:go', (e, { id, input }) => {
@@ -299,7 +525,7 @@ ipcMain.on('devtools', () => {
 ipcMain.on('overlay', async (e, v) => {
   const on = !!v;
   if (on && !overlay) {
-    // Снимок страницы, чтобы под меню/настройками не было пустоты, пока страница спрятана.
+    // Снимок страницы, чтобы под меню/панелью не было пустоты, пока страница спрятана.
     const t = active();
     if (t && t.view && !t.home && win) {
       try {
@@ -311,6 +537,28 @@ ipcMain.on('overlay', async (e, v) => {
   overlay = on;
   layout();
   if (!on && win) win.webContents.send('snapshot', '');
+});
+ipcMain.handle('history:get', () => history.slice(-1000).reverse());
+ipcMain.handle('history:clear', async () => {
+  history = [];
+  saveHistoryNow();
+  try { await session.fromPartition(PARTITION).clearCache(); } catch (e) { /* ignore */ }
+  return true;
+});
+ipcMain.handle('vpn:refresh', async () => {
+  const r = await vpnRefresh();
+  if (settings.vpn.enabled) await vpnStart();
+  return r;
+});
+ipcMain.handle('vpn:apply', async () => {
+  if (settings.vpn.enabled) await vpnStart();
+  return vpnState;
+});
+ipcMain.handle('vpn:toggle', async (e, on) => {
+  settings.vpn = { ...settings.vpn, enabled: !!on };
+  saveSettings();
+  if (on) await vpnStart(); else await vpnStop();
+  return vpnState;
 });
 
 // ---------- запуск ----------
@@ -326,16 +574,25 @@ if (!gotLock) {
       if (u) newTab(u);
     }
   });
-  app.whenReady().then(() => {
-    settingsFile = path.join(app.getPath('userData'), 'settings.json');
+  app.on('before-quit', () => { saveHistoryNow(); vpnKill(); });
+  app.whenReady().then(async () => {
+    const dir = app.getPath('userData');
+    settingsFile = path.join(dir, 'settings.json');
+    historyFile = path.join(dir, 'history.json');
+    serversFile = path.join(dir, 'servers.json');
     loadSettings();
-    const ses = session.fromPartition(PARTITION);
-    ses.setUserAgent(ses.getUserAgent().replace(/\sElectron\/\S+/, '').replace(/\sorbis\/\S+/i, ''));
+    loadHistory();
+    for (const part of [PARTITION, INCOG]) {
+      const ses = session.fromPartition(part);
+      ses.setUserAgent(ses.getUserAgent().replace(/\sElectron\/\S+/, '').replace(/\sorbis\/\S+/i, ''));
+    }
     createWindow();
     buildMenu();
     nativeTheme.on('updated', applyOverlayTheme);
     const u = process.argv.find((a) => /^https?:\/\//i.test(a));
     newTab(u);
+    setVpn({ servers: vpn.loadServers(serversFile).length });
+    if (settings.vpn.enabled) vpnStart();
   });
   app.on('window-all-closed', () => app.quit());
 }

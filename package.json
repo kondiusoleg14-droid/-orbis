@@ -1,6 +1,6 @@
 {
   "name": "orbis",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Orbis browser",
   "author": "Orbis",
   "main": "main.js",
@@ -17,9 +17,13 @@
     "files": [
       "main.js",
       "preload.js",
+      "vpn.js",
       "ui.html",
       "icon.ico",
       "package.json"
+    ],
+    "extraResources": [
+      { "from": "bin", "to": "bin", "filter": [ "sing-box.exe" ] }
     ],
     "win": {
       "target": [ "portable" ],
